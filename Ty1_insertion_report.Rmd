@@ -2151,6 +2151,7 @@ Is Ty1 inserted upstream of non-preferred codons preferentially over preferred c
 ```{r define-isoacceptor-codon-test}
 # One row per tRNA gene copy and library, with log2 coverage (log2.cov) shared by the tests, the
 # plots and the power analysis. Coverage is per kb per million reads (coverage.pbp.norm).
+# `pseudocount` (constant) is the value added before the log2 transformation.
 # `strain_types` and `subunits` restrict the libraries used; NULL keeps all.
 # `level` sets the testing unit (column `unit`): each "library" separately, or all libraries of
 # a "subunit" together. copy.id identifies a gene copy across libraries.
@@ -2204,7 +2205,8 @@ get_isoacceptor_copy_df <- function(coverage_df, libs_for_filtering, proximity =
   # Half the smallest non-zero value keeps zeros finite on the log scale
   pseudocount <- min(copy_df$coverage.pbp.norm[copy_df$coverage.pbp.norm > 0]) / 2
 
-  dplyr::mutate(copy_df, log2.cov = log2(coverage.pbp.norm + pseudocount))
+  dplyr::mutate(copy_df, pseudocount = pseudocount,
+                log2.cov = log2(coverage.pbp.norm + pseudocount))
 }
 
 # Rows describing each testing unit: library level keeps library/strain.type/group.
@@ -2610,9 +2612,9 @@ te_cov_df <- get_isoacceptor_copy_df(
   dplyr::group_by(library, trna.name, proximity, strain.type, sugar) |> 
   dplyr::summarise(
     copy_number = n() / 2,  # Divide by 2 for each strand
+    log2.cov = log2(sum(coverage.pbp.norm) + dplyr::first(pseudocount)),
     coverage.pbp.norm = sum(coverage.pbp.norm),
-    insertions = sum(insertions),
-    log2.cov = sum(log2.cov)
+    insertions = sum(insertions)
   ) |>
   ungroup()
 
@@ -2624,22 +2626,27 @@ te_wt_cov_df <- te_cov_df |>
   dplyr::select(trna.name, wt.library = library, wt.insertions = insertions,
                 wt.coverage = coverage.pbp.norm, wt.log2.cov = log2.cov)
 
-te_cov_df |>
+te_mut_vs_wt_df <- te_cov_df |>
   dplyr::filter(strain.type == "Mutant") |>
   dplyr::inner_join(te_wt_cov_df, by = "trna.name") |> 
   dplyr::transmute(
     library, trna.name,
     wt.insertions, mut.insertions = insertions,
-    wt.coverage = signif(wt.coverage, 3),
-    mut.coverage = signif(coverage.pbp.norm, 3),
-    log2.fc = round(log2.cov - wt.log2.cov, 2)
+    wt.coverage, mut.coverage = coverage.pbp.norm,
+    log2.fc = log2.cov - wt.log2.cov
+  )
+
+te_mut_vs_wt_df |>
+  dplyr::mutate(
+    dplyr::across(c(wt.coverage, mut.coverage), \(x) signif(x, 3)),
+    log2.fc = round(log2.fc, 2)
   ) |>
   knitr::kable() |>
   kableExtra::kable_minimal()
 ```
 
 ```{r compare-te-within-gene, tab.cap="Within-gene Ty1 coverage of the non-preferred tE(CUC) and preferred tE(UUC) isoacceptors in each galactose RPC160 library. Coverage is per kb per million reads, summed over gene copies and then divided by the isoacceptor's copy number (per-copy coverage). diff is the absolute difference in per-copy coverage (tE(CUC) minus tE(UUC)); total.diff is the same difference for coverage summed across copies without copy-number normalisation."}
-te_cov_df |>
+te_gene_pref_df <- te_cov_df |>
   dplyr::filter(strain.type == "Mutant") |> 
   dplyr::mutate(
     per.copy.cov = coverage.pbp.norm / copy_number,
@@ -2659,9 +2666,22 @@ te_cov_df |>
     diff = signif(per.copy.cov_cuc - per.copy.cov_uuc, 3),
     total.diff = signif(total.cov_cuc - total.cov_uuc, 3)
   ) |>
-  dplyr::arrange(library) |>
+  dplyr::arrange(library)
+
+te_gene_pref_df |> 
   knitr::kable() |>
   kableExtra::kable_minimal()
+```
+
+```{r write-tE-gene-preference-spreadsheet}
+
+writexl::write_xlsx(
+  x = list(
+    "Isoacceptor Preference" = te_gene_pref_df,
+    "Isoacceptor coverage" = te_mut_vs_wt_df
+  ),
+  path = file.path(params$output_dir, "tE_isoacceptor_pref_coverage_table.xlsx")
+)
 ```
 
 ```{r tgly-gcc-rpc160-wt-unique-insertions, tab.cap="Number of uniquely-mapped Ty1 insertions upstream of each tG(GCC) gene copy in the galactose RPC160 wild-type library, with coverage normalised per kb per million reads. Gene copies are ordered by insertion count."}
