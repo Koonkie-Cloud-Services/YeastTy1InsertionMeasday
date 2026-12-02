@@ -56,15 +56,99 @@ summarise_coverage_by_feature <- function(df, ...) {
     return()
 }
 
+# tRNA gene name at isoacceptor ("tE(CUC)") or amino acid type ("tE") resolution
+trna_name_at_level <- function(x, name_level = c("isoacceptor", "type")) {
+  name_level <- match.arg(name_level)
+  if (name_level == "type") sub("^(t.).*", "\\1", x) else sub("\\).*$", ")", x)
+}
+
+# One row per library and tRNA gene copy: the shared starting point for every tRNA analysis.
+# Coverage rows are named from `trna_df` by position (gene, upstream and downstream regions),
+# counts from both read strands are summed for each gene copy, and copies absent from a library
+# (the coverage table drops regions with no reads) are added back as zeros. `copy.id`
+# (chr:start:end) identifies a gene copy across libraries and `trna.gene` is its full gene name. Library metadata columns are
+# recomputed from the library names.
+get_trna_copy_coverage_df <- function(coverage_df, trna_df, libs_for_filtering = character(),
+                                      proximity = c("gene", "upstream", "downstream"),
+                                      name_level = c("isoacceptor", "type")) {
+  proximity <- match.arg(proximity, several.ok = TRUE)
+  name_level <- match.arg(name_level)
+  keep_proximity <- proximity
+  sum_cols <- intersect(c("coverage", "coverage.pbp", "coverage.pbp.norm", "tpm"),
+                        names(coverage_df))
+
+  trna_cov_df <- coverage_df %>%
+    dplyr::filter(
+      grepl(pattern = "tRNA", x = feature.name),
+      !library %in% libs_for_filtering
+    ) %>%
+    dplyr::select(!dplyr::any_of(c("subunit", "sugar", "strain.type", "group")))
+  n_regions <- nrow(trna_cov_df)
+
+  trna_cov_df <- trna_cov_df %>%
+    dplyr::left_join(trna_df %>% dplyr::select(trna.name, chr, end),
+                     by = c("chr", "end")) %>%
+    dplyr::left_join(trna_df %>% dplyr::select(trna.name, chr, start),
+                     by = c("chr", "end" = "start"), suffix = c("", ".up")) %>%
+    dplyr::left_join(trna_df %>% dplyr::select(trna.name, chr, end),
+                     by = c("chr", "start" = "end"), suffix = c("", ".down"))
+  # A region matching several tRNA genes would be double counted
+  stopifnot(nrow(trna_cov_df) == n_regions)
+
+  trna_cov_df %>%
+    dplyr::mutate(
+      trna.gene = dplyr::coalesce(trna.name, trna.name.up, trna.name.down),
+      trna.name = trna_name_at_level(trna.gene, name_level),
+      proximity = dplyr::case_when(
+        feature.name == "tRNA" ~ "gene",
+        feature.name == "tRNA upstream" ~ "upstream",
+        feature.name == "tRNA downstream" ~ "downstream",
+        .default = NA
+      )
+    ) %>%
+    dplyr::filter(!is.na(trna.gene), proximity %in% keep_proximity) %>%
+    dplyr::summarise(
+      dplyr::across(dplyr::all_of(sum_cols), \(x) sum(x, na.rm = TRUE)),
+      .by = c(library, trna.gene, trna.name, proximity, chr, start, end)
+    ) %>%
+    tidyr::complete(
+      library,
+      tidyr::nesting(trna.gene, trna.name, proximity, chr, start, end),
+      fill = stats::setNames(as.list(rep(0, length(sum_cols))), sum_cols)
+    ) %>%
+    dplyr::mutate(
+      feature.length = end - start,
+      copy.id = paste(chr, start, end, sep = ":")
+    ) %>%
+    extract_metadata_from_library_names()
+}
+
+# Coverage of each tRNA type in every library from get_trna_copy_coverage_df().
+# `summary` sets `cov.norm`: "total" is the coverage summed over gene copies, "mean" is the
+# total divided by the number of gene copies (per-copy coverage). n.copies and insertions
+# (read count summed over copies) are always returned.
+summarise_trna_coverage <- function(copy_df, summary = c("mean", "total")) {
+  summary <- match.arg(summary)
+  copy_df %>%
+    dplyr::summarise(
+      n.copies = dplyr::n_distinct(copy.id),
+      insertions = sum(coverage),
+      cov.norm = sum(coverage.pbp.norm),
+      .by = c(library, trna.name, proximity,
+              dplyr::any_of(c("subunit", "sugar", "strain.type", "group")))
+    ) %>%
+    dplyr::mutate(cov.norm = if (summary == "mean") cov.norm / n.copies else cov.norm)
+}
+
 load_genome_coverage_data_frame <- function(file_path, blackout_df, neighbourhoods, library_size_df) {
   hm.cov_file_column_names <- c(
-    "library"="V1",
-    "chr"="V2",
-    "start"="V3",
-    "end"="V4",
-    "feature.name"="V5",
-    "strand"="V6",
-    "coverage"="V7"
+    "library" = "V1",
+    "chr" = "V2",
+    "start" = "V3",
+    "end" = "V4",
+    "feature.name" = "V5",
+    "strand" = "V6",
+    "coverage" = "V7"
   )
   
   .load_genome_coverage_table(

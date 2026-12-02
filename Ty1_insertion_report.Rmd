@@ -1441,7 +1441,6 @@ calculate_feature_coverage_between_mutant_and_wt <- function(df) {
     "strain.type",
     "group",
     "chr",
-    "strand",
     "end",
     "trna.name",
     "proximity",
@@ -1464,7 +1463,7 @@ calculate_feature_coverage_between_mutant_and_wt <- function(df) {
                 values_from = "mean_cov.norm",
                 values_fill = 0) %>% 
     left_join(df.wt,
-              by = c("subunit", "chr", "strand", "end", "trna.name", "proximity"),
+              by = c("subunit", "chr", "end", "trna.name", "proximity"),
               suffix = c('', '.wt')) %>%
     group_by(subunit, group, trna.name, proximity) %>% 
     summarise(
@@ -1520,7 +1519,16 @@ subset_trna_gene_body_coverage <- function(full_cov_df, trna_df, libs_for_filter
 }
 
 # Plot tRNA coverage heatmaps for each subunit panel
-plot_trna_heatmaps_by_subunit <- function(trna_cov_df, meta_df) {
+# `proximity` ("gene" or "upstream") and `reads` ("dedup" for hm.full_cov_df, "unique" for
+# hm.full_uniq_cov_df) are only used to label each panel's title together with its subunit.
+plot_trna_heatmaps_by_subunit <- function(trna_cov_df, meta_df, proximity = c("gene", "upstream"),
+                                          reads = c("dedup", "unique"),
+                                          value_col = "mean_cov.norm",
+                                          legend_title = "Mean\ncoverage") {
+  proximity <- match.arg(proximity)
+  reads <- match.arg(reads)
+  reads_label <- c(dedup = "deduplicated reads",
+                   unique = "deduplicated + unique reads")[[reads]]
   for (panel in unique(meta_df$subunit)) {
     subset_cov_mat <- trna_cov_df %>% 
         extract_metadata_from_library_names() %>% 
@@ -1528,7 +1536,7 @@ plot_trna_heatmaps_by_subunit <- function(trna_cov_df, meta_df) {
         dplyr::select(tidyselect::all_of(c(
           "library",
           "trna.name",
-          "vals" = "mean_cov.norm"
+          "vals" = value_col
         ))) %>% 
         tidyr::pivot_wider(names_from = "trna.name",
                            values_from = "vals",
@@ -1555,8 +1563,9 @@ plot_trna_heatmaps_by_subunit <- function(trna_cov_df, meta_df) {
       meta_df = meta_df[colnames(subset_cov_mat), , drop = FALSE] %>% 
         dplyr::filter(subunit == panel),
       annotations = c("strain.type", "sugar"),
-      brewer_palette_name = c("Set1", "Set3")
-    ))
+      brewer_palette_name = c("Set1", "Set3"),
+      legend_title = legend_title
+    ), column_title = paste0(panel, " | ", proximity, " | ", reads_label))
   }
 }
 
@@ -1574,20 +1583,16 @@ run_trna_coverage_t_tests <- function(named_cov_df, feature_filter, libs_for_fil
     "tRNA downstream" = "downstream"
   )[[feature_filter]]
 
-  # Zero-coverage regions were added by complete() with NA read counts and no feature name,
-  # so select on proximity (not feature.name) to keep them as true zeros.
+  # named_cov_df comes from get_trna_copy_coverage_df(): one row per library and gene copy
+  # (both strands summed) with zero-coverage copies already filled in.
   tmp_trna_cov_df <- named_cov_df %>%
     dplyr::filter(
       proximity == proximity_filter,
       !library %in% libs_for_filtering,
       sugar == "Galactose",
-      subunit != "Other",
-      !is.na(trna.name)
+      subunit != "Other"
     ) %>%
-    dplyr::mutate(
-      coverage.count = dplyr::coalesce(coverage, 0),
-      copy.id = paste(chr, start, end, strand, sep = ":")
-    )
+    dplyr::mutate(coverage.count = coverage)
 
   stopifnot(!anyDuplicated(tmp_trna_cov_df[c("library", "copy.id")]))
 
@@ -1682,9 +1687,13 @@ run_trna_coverage_t_tests <- function(named_cov_df, feature_filter, libs_for_fil
       kableExtra::kable_minimal()
   }
 
-  format_table(trna_t_test_res_df) |>
-    as.character() |>
-    cat()
+  if (nrow(trna_t_test_res_df) > 0) {
+    format_table(trna_t_test_res_df) |>
+      as.character() |>
+      cat()
+  } else {
+    cat("\n\nNo tRNA type had an adjusted p-value below ", alpha, ".\n\n", sep = "")
+  }
 
   if (!is.null(output_file)) {
     # Unrounded values; the second sheet has every test, not just significant tRNA types.
@@ -1699,7 +1708,7 @@ run_trna_coverage_t_tests <- function(named_cov_df, feature_filter, libs_for_fil
     )
   }
 
-  if (!render_pdf && !is.null(output_file)) {
+  if (!render_pdf && !is.null(output_file) && nrow(trna_t_test_res_df) > 0) {
     kableExtra::save_kable(
       x = format_table(trna_t_test_res_df),
       file = output_file
@@ -1720,7 +1729,7 @@ hm.trna_cov_df <- subset_trna_upstream_coverage(hm.full_cov_df, trna_df, p.libs_
 
 ```{r plot-trna-coverage-heatmap, fig.cap="Normalised mean read coverage upstream of tRNA genes. tRNA gene names are row names, library names are columns. The minimum, median (i.e., 50th percentile) and maximum values are shown in the colour scale, as well as the 75th and 90th percentiles. Mean coverage values were calculated by taking the average number of reads mapped to a tRNA gene divided by the length of the gene and number of million reads sequenced.", fig.height=8, fig.width=10}
 
-plot_trna_heatmaps_by_subunit(hm.trna_cov_df, hm.meta_df)
+plot_trna_heatmaps_by_subunit(hm.trna_cov_df, hm.meta_df, proximity = "upstream", reads = "dedup")
 ```
 
 
@@ -1730,52 +1739,23 @@ hm.trna_gene_cov_df <- subset_trna_gene_body_coverage(hm.full_cov_df, trna_df, p
 
 ```{r plot-trna-gene-body-coverage-heatmap, fig.cap="Normalised mean read coverage within tRNA genes. tRNA gene names are row names, library names are columns. The minimum, median (i.e., 50th percentile) and maximum values are shown in the colour scale, as well as the 75th and 90th percentiles. Mean coverage values were calculated by taking the average number of reads mapped within a tRNA gene divided by the length of the gene and number of million reads sequenced."}
 
-plot_trna_heatmaps_by_subunit(hm.trna_gene_cov_df, hm.meta_df)
+plot_trna_heatmaps_by_subunit(hm.trna_gene_cov_df, hm.meta_df, proximity = "gene", reads = "dedup")
 ```
 
 ```{r calc-trna-coverage-for-mutant-and-wt}
-trna_named_cov_df <- hm.full_cov_df %>%
-  dplyr::filter(
-    grepl(pattern = 'tRNA', x = feature.name),
-    !library %in% p.libs_for_filtering
-  ) %>%
-  # Strip library metadata
-  select(!all_of(c("subunit", "sugar", "strain.type", "group"))) |> 
-  dplyr::left_join(trna_df %>% 
-                     select(trna.name, chr, end),
-                   by = c("chr", "end")) %>%
-  dplyr::left_join(trna_df %>% 
-                     select(trna.name, chr, start),
-                   by = c("chr", "end" = "start"),
-                   suffix = c('', '.up')) %>%
-  dplyr::left_join(trna_df %>% 
-                     select(trna.name, chr, end),
-                   by = c("chr", "start" = "end"),
-                   suffix = c('', '.down')) |>
-  dplyr::mutate(
-    trna.name = coalesce(trna.name, trna.name.up, trna.name.down),
-    trna.name = gsub(pattern = '^(t.).*',
-                     replacement = '\\1',
-                     x = trna.name),
-    proximity = case_when(
-      feature.name == "tRNA" ~ "gene",
-      feature.name == "tRNA upstream" ~ "upstream",
-      feature.name == "tRNA downstream" ~ "downstream",
-      .default = NA
-    )
-  ) |> 
-  complete(library,
-           nesting(trna.name, proximity, chr, start, end, strand),
-           fill = list(coverage.pbp.norm = 0)) |> 
-  extract_metadata_from_library_names() |> 
+trna_named_cov_df <- get_trna_copy_coverage_df(
+  hm.full_cov_df,
+  trna_df,
+  libs_for_filtering = p.libs_for_filtering,
+  name_level = "type"
+) |>
   dplyr::filter(
     sugar == "Galactose",
     subunit != "Other"
   )
-  
 
 trna_cov_df.mut_vs_wt <- trna_named_cov_df |> 
-  summarise_coverage_by_feature(subunit, strain.type, group, chr, end, strand, trna.name, proximity) |> 
+  summarise_coverage_by_feature(subunit, strain.type, group, chr, end, trna.name, proximity) |> 
   dplyr::filter(trna.name != "tX") |> 
   calculate_feature_coverage_between_mutant_and_wt()
 
@@ -1953,7 +1933,7 @@ TODO: reorder the x-axis for each library - not the same order for each.
 
 ```{r trna-insertion-boxplots, fig.cap="Very few regions upstream of tRNA genes had significantly more Ty1 insertions in mutants than wild-type. Upstream regions of tW tRNA genes recruited the most Ty1 insertions across all strains. Normalised coverage values were calculated by dividing the total number of reads mapped by the number of base-pairs in the upstream region (1000) and the millions of sequenced reads."}
 trna_named_cov_df |> 
-  summarise_coverage_by_feature(subunit, strain.type, group, chr, end, strand, trna.name, proximity) %>%
+  summarise_coverage_by_feature(subunit, strain.type, group, chr, end, trna.name, proximity) %>%
   dplyr::filter(
     trna.name != "tX",
     proximity %in% c("upstream")
@@ -1980,7 +1960,7 @@ hm.trna_uniq_cov_df <- subset_trna_upstream_coverage(hm.full_uniq_cov_df, trna_d
 
 ```{r plot-trna-unique-coverage-heatmap, fig.cap="Normalised mean read coverage upstream of tRNA genes using uniquely-mapped reads only. tRNA gene names are row names, library names are columns.", fig.height=8, fig.width=10}
 
-plot_trna_heatmaps_by_subunit(hm.trna_uniq_cov_df, hm.meta_df)
+plot_trna_heatmaps_by_subunit(hm.trna_uniq_cov_df, hm.meta_df, proximity = "upstream", reads = "unique")
 ```
 
 ```{r subset-tRNA-gene-body-unique-coverage-data}
@@ -1989,43 +1969,16 @@ hm.trna_gene_uniq_cov_df <- subset_trna_gene_body_coverage(hm.full_uniq_cov_df, 
 
 ```{r plot-trna-gene-body-unique-coverage-heatmap, fig.cap="Normalised mean read coverage within tRNA genes using uniquely-mapped reads only. tRNA gene names are row names, library names are columns."}
 
-plot_trna_heatmaps_by_subunit(hm.trna_gene_uniq_cov_df, hm.meta_df)
+plot_trna_heatmaps_by_subunit(hm.trna_gene_uniq_cov_df, hm.meta_df, proximity = "gene", reads = "unique")
 ```
 
 ```{r calc-trna-unique-coverage-for-mutant-and-wt}
-trna_named_uniq_cov_df <- hm.full_uniq_cov_df %>%
-  dplyr::filter(
-    grepl(pattern = 'tRNA', x = feature.name),
-    !library %in% p.libs_for_filtering
-  ) %>%
-  select(!all_of(c("subunit", "sugar", "strain.type", "group"))) |> 
-  dplyr::left_join(trna_df %>% 
-                     select(trna.name, chr, end),
-                   by = c("chr", "end")) %>%
-  dplyr::left_join(trna_df %>% 
-                     select(trna.name, chr, start),
-                   by = c("chr", "end" = "start"),
-                   suffix = c('', '.up')) %>%
-  dplyr::left_join(trna_df %>% 
-                     select(trna.name, chr, end),
-                   by = c("chr", "start" = "end"),
-                   suffix = c('', '.down')) |>
-  dplyr::mutate(
-    trna.name = coalesce(trna.name, trna.name.up, trna.name.down),
-    trna.name = gsub(pattern = '^(t.).*',
-                     replacement = '\\1',
-                     x = trna.name),
-    proximity = case_when(
-      feature.name == "tRNA" ~ "gene",
-      feature.name == "tRNA upstream" ~ "upstream",
-      feature.name == "tRNA downstream" ~ "downstream",
-      .default = NA
-    )
-  ) |> 
-  complete(library,
-           nesting(trna.name, proximity, chr, start, end, strand),
-           fill = list(coverage.pbp.norm = 0)) |> 
-  extract_metadata_from_library_names() |> 
+trna_named_uniq_cov_df <- get_trna_copy_coverage_df(
+  hm.full_uniq_cov_df,
+  trna_df,
+  libs_for_filtering = p.libs_for_filtering,
+  name_level = "type"
+) |>
   dplyr::filter(
     sugar == "Galactose",
     subunit != "Other"
@@ -2061,86 +2014,65 @@ run_trna_coverage_t_tests(
 ### Heatmaps
 
 ```{r define-trna-codon-dataframe}
-get_trna_codon_df <- function(coverage_df, meta_df, proximity = "gene") {
-  coverage_df %>%
-    dplyr::filter(
-      grepl(pattern = 'tRNA', x = feature.name),
-      !library %in% p.libs_for_filtering
-    ) %>%
-    # Strip library metadata
-    select(!any_of(c("subunit", "sugar", "strain.type", "group"))) |> 
-    dplyr::left_join(trna_df %>% 
-                       select(trna.name, chr, end),
-                     by = c("chr", "end")) %>%
-    dplyr::left_join(trna_df %>% 
-                       select(trna.name, chr, start),
-                     by = c("chr", "end" = "start"),
-                     suffix = c('', '.up')) %>%
-    dplyr::left_join(trna_df %>% 
-                       select(trna.name, chr, end),
-                     by = c("chr", "start" = "end"),
-                     suffix = c('', '.down')) |>
-    dplyr::mutate(
-      trna.name = coalesce(trna.name, trna.name.up, trna.name.down),
-      proximity = case_when(
-        feature.name == "tRNA" ~ "gene",
-        feature.name == "tRNA upstream" ~ "upstream",
-        feature.name == "tRNA downstream" ~ "downstream",
-        .default = NA
-      )
-    ) |> 
-    complete(library,
-             nesting(trna.name, proximity, chr, start, end, strand),
-             fill = list(coverage.pbp.norm = 0)) |> 
-    extract_metadata_from_library_names() |> 
-    dplyr::filter(
-      proximity == {{proximity}},
-      library %in% rownames(meta_df)
-    ) |>
-    mutate(
-      trna.name = stringr::str_replace(trna.name,
-                                       pattern = "\\).*$",
-                                       replacement = ")") 
-    ) |>
-    group_by(library, strand, trna.name) |> 
-    summarise(
-      n_isoacceptors = n(),
-      mean_cov.norm = sum(coverage.pbp.norm) / n_isoacceptors,
-      .groups = "drop_last"
-    ) |> 
-    ungroup() |> 
-    summarise(mean_cov.norm = sum(mean_cov.norm),
-              # .groups = "drop",
-              .by = all_of(c("library", "trna.name")))
+# Coverage of each tRNA isoacceptor in every library of `meta_df`. `summary` is "mean" (per gene
+# copy) or "total" (summed over gene copies); the value is returned in `cov.norm`.
+get_trna_codon_df <- function(coverage_df, meta_df, proximity = "gene",
+                              summary = c("mean", "total")) {
+  get_trna_copy_coverage_df(
+    coverage_df,
+    trna_df,
+    libs_for_filtering = p.libs_for_filtering,
+    proximity = proximity
+  ) |>
+    dplyr::filter(library %in% rownames(meta_df)) |>
+    summarise_trna_coverage(summary = summary) |>
+    dplyr::select(library, trna.name, cov.norm)
 }
 ```
 
-TODO: divide by copy number of the tRNA gene
 
-```{r trna-codon-coverage-plot}
+```{r trna-codon-coverage-plot, fig.cap="Mean Ty1 insertion coverage within tRNA genes for each tRNA isoacceptor (rows) in each RPC160 and RPC34 library (columns), one panel per subunit. Coverage is from deduplicated reads (including non-unique alignments), normalised per kb per million reads, summed over both strands of each gene copy and averaged over the gene copies of the isoacceptor (per-copy coverage). Rows and columns are clustered by Canberra distance; the colour scale shows the minimum, median, 75th and 90th percentiles and maximum.", fig.height=8, fig.width=10}
 trna_codon_meta_df <- hm.meta_df |> 
   filter(
     subunit %in% c("RPC160", "RPC34"),
     # sugar == "Galactose"
   )
 
+# "mean" (per gene copy) or "total" (summed over gene copies)
+trna_codon_summary <- "mean"
+trna_codon_legend_title <- paste0(tools::toTitleCase(trna_codon_summary), "\ncoverage")
+
 plot_trna_heatmaps_by_subunit(
   trna_cov_df = get_trna_codon_df(
-    hm.full_cov_df, meta_df = trna_codon_meta_df, proximity = "gene"
+    hm.full_cov_df,
+    meta_df = trna_codon_meta_df,
+    proximity = "gene",
+    summary = trna_codon_summary
   ) |> 
     filter(trna.name != "tX(XXX)"),
-  meta_df = trna_codon_meta_df
+  meta_df = trna_codon_meta_df,
+  proximity = "gene",
+  reads = "dedup",
+  value_col = "cov.norm",
+  legend_title = trna_codon_legend_title
 )
 ```
 
 
-```{r trna-codon-unique-coverage-plot}
+```{r trna-codon-unique-coverage-plot, fig.cap="Mean Ty1 insertion coverage upstream of tRNA genes for each tRNA isoacceptor (rows) in each RPC160 and RPC34 library (columns), one panel per subunit. Coverage is from deduplicated, uniquely-mapped reads only, normalised per kb per million reads, summed over both strands of each gene copy and averaged over the gene copies of the isoacceptor (per-copy coverage). Rows and columns are clustered by Canberra distance; the colour scale shows the minimum, median, 75th and 90th percentiles and maximum.", fig.height=8, fig.width=10}
 plot_trna_heatmaps_by_subunit(
   trna_cov_df = get_trna_codon_df(
-    hm.full_uniq_cov_df, meta_df = trna_codon_meta_df, proximity = "upstream"
+    hm.full_uniq_cov_df,
+    meta_df = trna_codon_meta_df,
+    proximity = "upstream",
+    summary = trna_codon_summary
   ) |> 
     filter(trna.name != "tX(XXX)"),
-  meta_df = trna_codon_meta_df
+  meta_df = trna_codon_meta_df,
+  proximity = "upstream",
+  reads = "unique",
+  value_col = "cov.norm",
+  legend_title = trna_codon_legend_title
 )
 ```
 
@@ -2154,7 +2086,8 @@ Is Ty1 inserted upstream of non-preferred codons preferentially over preferred c
 # `pseudocount` (constant) is the value added before the log2 transformation.
 # `strain_types` and `subunits` restrict the libraries used; NULL keeps all.
 # `level` sets the testing unit (column `unit`): each "library" separately, or all libraries of
-# a "subunit" together. copy.id identifies a gene copy across libraries.
+# a "subunit" together. copy.id identifies a gene copy across libraries; counts from both
+# strands are summed for each copy.
 get_isoacceptor_copy_df <- function(coverage_df, libs_for_filtering, proximity = "upstream",
                                     level = c("library", "subunit"),
                                     strain_types = if (level == "library") "Wild-type",
@@ -2162,45 +2095,15 @@ get_isoacceptor_copy_df <- function(coverage_df, libs_for_filtering, proximity =
   level <- match.arg(level)
   stopifnot(proximity %in% c("gene", "upstream", "downstream"))
 
-  copy_df <- coverage_df %>%
+  copy_df <- get_trna_copy_coverage_df(
+    coverage_df, trna_df, libs_for_filtering, proximity = proximity
+  ) |>
     dplyr::filter(
-      grepl(pattern = "tRNA", x = feature.name),
-      !library %in% libs_for_filtering
-    ) %>%
-    dplyr::select(!dplyr::any_of(c("subunit", "sugar", "strain.type", "group"))) |>
-    dplyr::left_join(trna_df %>% dplyr::select(trna.name, chr, end),
-                     by = c("chr", "end")) %>%
-    dplyr::left_join(trna_df %>% dplyr::select(trna.name, chr, start),
-                     by = c("chr", "end" = "start"), suffix = c("", ".up")) %>%
-    dplyr::left_join(trna_df %>% dplyr::select(trna.name, chr, end),
-                     by = c("chr", "start" = "end"), suffix = c("", ".down")) |>
-    dplyr::mutate(
-      trna.name = dplyr::coalesce(trna.name, trna.name.up, trna.name.down),
-      proximity = dplyr::case_when(
-        feature.name == "tRNA" ~ "gene",
-        feature.name == "tRNA upstream" ~ "upstream",
-        feature.name == "tRNA downstream" ~ "downstream",
-        .default = NA
-      )
-    ) |>
-    # Copies with no reads are absent from the coverage data; add them back as zeros
-    tidyr::complete(library,
-                    tidyr::nesting(trna.name, proximity, chr, start, end, strand),
-                    fill = list(coverage.pbp.norm = 0)) |>
-    extract_metadata_from_library_names() |>
-    dplyr::filter(
-      proximity == {{proximity}},
-      # sugar == "Galactose",
       subunit != "Other",
-      !is.na(trna.name),
       is.null(strain_types) | strain.type %in% strain_types,
       is.null(subunits) | subunit %in% subunits
     ) |>
-    dplyr::mutate(
-      trna.name = stringr::str_replace(trna.name, "\\).*$", ")"),
-      copy.id = paste(chr, start, end, strand, sep = ":"),
-      unit = if (level == "library") library else as.character(subunit)
-    )
+    dplyr::mutate(unit = if (level == "library") library else as.character(subunit))
 
   # Half the smallest non-zero value keeps zeros finite on the log scale
   pseudocount <- min(copy_df$coverage.pbp.norm[copy_df$coverage.pbp.norm > 0]) / 2
@@ -2271,7 +2174,8 @@ fit_isoacceptor_mixed <- function(pair_df, alternative = "greater", alpha = 0.05
 }
 
 # Box plots of the per-copy values used by run_isoacceptor_codon_tests (same arguments), with
-# every gene copy drawn so that copies far from the group median are visible. Copies beyond
+# every gene copy drawn (`value_col` sets the plotted value: log2 coverage, coverage per kb per
+# million reads, or raw read count) so that copies far from the group median are visible. Copies beyond
 # 1.5 x IQR from the box are labelled with their chromosome:start when label_outliers = TRUE.
 # Returns a ggplot faceted by testing unit (rows) and isoacceptor pair (columns). At the
 # subunit level each library contributes one point per gene copy, coloured/shaped by library.
@@ -2280,8 +2184,11 @@ plot_isoacceptor_codon_distributions <- function(coverage_df, pairs_df, libs_for
                                                  level = c("library", "subunit"),
                                                  strain_types = if (level == "library") "Wild-type",
                                                  subunits = c("RPC160", "RPC34"),
-                                                 label_outliers = TRUE) {
+                                                 label_outliers = TRUE,
+                                                 value_col = c("log2.cov", "coverage.pbp.norm",
+                                                               "coverage")) {
   level <- match.arg(level)
+  value_col <- match.arg(value_col)
   stopifnot(all(c("preferred", "non_preferred") %in% names(pairs_df)))
 
   copy_df <- get_isoacceptor_copy_df(coverage_df, libs_for_filtering, proximity, level,
@@ -2300,16 +2207,17 @@ plot_isoacceptor_codon_distributions <- function(coverage_df, pairs_df, libs_for
     dplyr::group_by(unit, pair, trna.name) %>%
     dplyr::mutate(
       n.copies = dplyr::n_distinct(copy.id),
-      iqr.bounds = list(stats::quantile(log2.cov, c(0.25, 0.75)) +
-                          c(-1.5, 1.5) * stats::IQR(log2.cov)),
-      is.outlier = log2.cov < iqr.bounds[[1]][1] | log2.cov > iqr.bounds[[1]][2]
+      iqr.bounds = list(stats::quantile(.data[[value_col]], c(0.25, 0.75)) +
+                          c(-1.5, 1.5) * stats::IQR(.data[[value_col]])),
+      is.outlier = .data[[value_col]] < iqr.bounds[[1]][1] |
+        .data[[value_col]] > iqr.bounds[[1]][2]
     ) %>%
     dplyr::ungroup() %>%
     # Show copy number in the axis labels
     dplyr::mutate(axis.label = paste0(trna.name, "\n(n = ", n.copies, ")"))
 
   jit <- position_jitter(width = 0.15, height = 0, seed = 1)
-  p <- ggplot(plot_df, aes(x = axis.label, y = log2.cov, fill = codon.class))
+  p <- ggplot(plot_df, aes(x = axis.label, y = .data[[value_col]], fill = codon.class))
   p <- p + geom_boxplot(outlier.shape = NA, alpha = 0.5, width = 0.6)
   p <- if (level == "subunit") {
     p + geom_point(aes(colour = library, shape = library), position = jit, size = 1.8,
@@ -2323,7 +2231,12 @@ plot_isoacceptor_codon_distributions <- function(coverage_df, pairs_df, libs_for
     scale_fill_brewer(palette = "Set1", name = "Codon class") +
     labs(
       x = NULL,
-      y = paste0("log2 coverage per kb per million reads (", proximity, ")")
+      y = paste0(
+        c(log2.cov = "log2 coverage per kb per million reads",
+          coverage.pbp.norm = "Coverage per kb per million reads",
+          coverage = "Read count")[[value_col]],
+        " (", proximity, ")"
+      )
     ) +
     theme_bw() +
     theme(strip.text.y = element_text(angle = 0))
@@ -2533,7 +2446,7 @@ power_isoacceptor_codon_tests(
 ) |> knitr::kable(digits = 3) |> kableExtra::kable_minimal()
 ```
 
-```{r run-isoacceptor-codon-upstream-rpc160-tests, tab.cap="One-sided Wilcoxon rank-sum tests of Ty1 insertion upstream of tRNA genes encoding non-preferred versus preferred isoacceptors, run separately in each galactose wild-type library. Each gene copy contributes one value, log2 coverage per kb per million reads, and gene copies are the unit of replication (values are not rescaled by copy number). The alternative hypothesis is that coverage is greater for the non-preferred isoacceptor; log2.fc is the Hodges-Lehmann median shift (non-preferred minus preferred) with its confidence interval. n.preferred and n.non_preferred are gene copy numbers. Adjusted p-values are Benjamini-Hochberg corrected across all comparisons in the table. Comparisons with fewer than two copies of an isoacceptor were not tested.", fig.cap="Distribution of Ty1 insertion coverage upstream of individual tRNA gene copies for preferred and non-preferred isoacceptor pairs. Each point is one gene copy (log2 coverage per kb per million reads); boxes show the median and interquartile range, with whiskers extending to 1.5 times the interquartile range. Copies beyond the whiskers are labelled with their chromosome and start position. Rows are libraries, columns are isoacceptor pairs, and the number of gene copies (n) is given beneath each isoacceptor name.", fig.height=7, fig.width=10}
+```{r run-isoacceptor-codon-upstream-rpc160-tests, tab.cap="One-sided Wilcoxon rank-sum tests of Ty1 insertion upstream of tRNA genes encoding non-preferred versus preferred isoacceptors, run separately in each galactose wild-type library. Each gene copy contributes one value, log2 coverage per kb per million reads, and gene copies are the unit of replication (values are not rescaled by copy number). The alternative hypothesis is that coverage is greater for the non-preferred isoacceptor; log2.fc is the Hodges-Lehmann median shift (non-preferred minus preferred) with its confidence interval. n.preferred and n.non_preferred are gene copy numbers. Adjusted p-values are Benjamini-Hochberg corrected across all comparisons in the table. Comparisons with fewer than two copies of an isoacceptor were not tested.", fig.cap="Distribution of Ty1 insertion coverage upstream of individual tRNA gene copies for preferred and non-preferred isoacceptor pairs. Each point is one gene copy (coverage per kb per million reads, from uniquely-mapped reads only); boxes show the median and interquartile range, with whiskers extending to 1.5 times the interquartile range. Copies beyond the whiskers are labelled with their chromosome and start position. Rows are libraries, columns are isoacceptor pairs, and the number of gene copies (n) is given beneath each isoacceptor name.", fig.height=7, fig.width=10}
 run_isoacceptor_codon_tests(
   coverage_df = hm.full_cov_df,
   level = "library",
@@ -2547,7 +2460,7 @@ run_isoacceptor_codon_tests(
 ) |> knitr::kable() |> kableExtra::kable_minimal()
 
 plot_isoacceptor_codon_distributions(
-  coverage_df = hm.full_cov_df,
+  coverage_df = hm.full_uniq_cov_df,
   level = "library",
   strain_types = c("Mutant", "Wild-type"),
   subunits = "RPC160",
@@ -2555,14 +2468,15 @@ plot_isoacceptor_codon_distributions(
     preferred = c("tL(CAA)", "tG(GCC)", "tK(CUU)"),
     non_preferred = c("tL(UAG)", "tG(UCC)", "tK(UUU)")
   ),
-  libs_for_filtering = p.libs_for_filtering
+  libs_for_filtering = p.libs_for_filtering,
+  value_col = "coverage.pbp.norm"
 )
 ```
 
 
-```{r plot-isoacceptor-codon-upstream-rpc34-boxplots, fig.cap="Distribution of Ty1 insertion coverage upstream of individual tRNA gene copies for preferred and non-preferred isoacceptor pairs. Each point is one gene copy (log2 coverage per kb per million reads); boxes show the median and interquartile range, with whiskers extending to 1.5 times the interquartile range. Copies beyond the whiskers are labelled with their chromosome and start position. Rows are libraries, columns are isoacceptor pairs, and the number of gene copies (n) is given beneath each isoacceptor name.", fig.height=7, fig.width=10}
+```{r plot-isoacceptor-codon-upstream-rpc34-boxplots, fig.cap="Distribution of Ty1 insertion coverage upstream of individual tRNA gene copies for preferred and non-preferred isoacceptor pairs. Each point is one gene copy (coverage per kb per million reads, from uniquely-mapped reads only; not log-transformed); boxes show the median and interquartile range, with whiskers extending to 1.5 times the interquartile range. Copies beyond the whiskers are labelled with their chromosome and start position. Rows are libraries, columns are isoacceptor pairs, and the number of gene copies (n) is given beneath each isoacceptor name.", fig.height=7, fig.width=10}
 plot_isoacceptor_codon_distributions(
-  coverage_df = hm.full_cov_df,
+  coverage_df = hm.full_uniq_cov_df,
   level = "library",
   strain_types = c("Mutant", "Wild-type"),
   subunits = "RPC34",
@@ -2570,7 +2484,8 @@ plot_isoacceptor_codon_distributions(
     preferred = c("tL(CAA)", "tG(GCC)", "tK(CUU)"),
     non_preferred = c("tL(UAG)", "tG(UCC)", "tK(UUU)")
   ),
-  libs_for_filtering = p.libs_for_filtering
+  libs_for_filtering = p.libs_for_filtering,
+  value_col = "coverage.pbp.norm"
 )
 ```
 
@@ -2608,10 +2523,10 @@ te_cov_df <- get_isoacceptor_copy_df(
   subunits = "RPC160"
 ) |>
   dplyr::filter(trna.name %in% c("tE(CUC)", "tE(UUC)")) |>
-  dplyr::mutate(insertions = dplyr::coalesce(coverage, 0)) |> 
+  dplyr::mutate(insertions = coverage) |>
   dplyr::group_by(library, trna.name, proximity, strain.type, sugar) |> 
   dplyr::summarise(
-    copy_number = n() / 2,  # Divide by 2 for each strand
+    copy_number = n(),
     log2.cov = log2(sum(coverage.pbp.norm) + dplyr::first(pseudocount)),
     coverage.pbp.norm = sum(coverage.pbp.norm),
     insertions = sum(insertions)
@@ -2694,12 +2609,9 @@ get_isoacceptor_copy_df(
     trna.name == "tG(GCC)",
     subunit == "RPC160"
   ) |>
-  dplyr::mutate(
-    trna.iso.name = dplyr::coalesce(trna.name.up, trna.name.down)
-  ) |> 
   dplyr::transmute(
-    library, trna.iso.name, chr, start, end, strand,
-    insertions = dplyr::coalesce(coverage, 0),
+    library, trna.gene, chr, start, end,
+    insertions = coverage,
     coverage.pbp.norm = signif(coverage.pbp.norm, 3)
   ) |>
   dplyr::arrange(library, dplyr::desc(insertions)) |>
